@@ -1,0 +1,28 @@
+{
+  "name": "backend",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "bun check",
+    "db:migrate": "bun --env-file=.env run prisma migrate dev",
+    "db:generate": "bun --env-file=.env run prisma generate",
+    "db:studio": "bun --env-file=.env run prisma studio",
+    "api": "bun --hot server.ts",
+    "worker": "bun worker.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "prisma": "7"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "@openrouter/sdk": "^1.4.25",
+    "@prisma/adapter-pg": "7",
+    "@prisma/client": "7",
+    "bullmq": "6",
+    "e2b": "^2.56.0"
+  }
+}

@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// every task is a state machine: CREATED -> QUEUED -> RUNNING -> WAITING_FOR_USER | COMPLETED | FAILED
+enum TaskStatus {
+  CREATED
+  QUEUED
+  RUNNING
+  WAITING_FOR_USER
+  COMPLETED
+  FAILED
+}
+
+model Task {
+  id             String     @id @default(uuid())
+  repoOwner      String
+  repoName       String
+  prompt         String
+  installationId String
+  status         TaskStatus @default(CREATED)
+  result         String?
+  error          String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  startedAt      DateTime?
+  finishedAt     DateTime?
+}
