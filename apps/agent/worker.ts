@@ -1,13 +1,16 @@
-import { Worker } from 'bullmq';
+import { UnrecoverableError, Worker } from 'bullmq';
 import { prisma } from './db';
 import { Prisma } from './generated/prisma/client';
 import { createRedisConnection, TASK_QUEUE, type TaskJob } from './queue';
 import { emitTaskEvent } from './events';
-import { runTask, type Checkpoint, type Checkpointing, type EmitEvent } from './runTask';
+import { runTask, TaskLimitError, type Checkpoint, type Checkpointing, type EmitEvent } from './runTask';
 import { sweepStuckTasks } from './sweeper';
 
 // how many tasks this one worker process runs at the same time; run more processes to scale further
 const CONCURRENCY = 2;
+// hard limits per task, so one bad task can't run or spend forever
+const TASK_TIME_LIMIT_MS = 20 * 60_000;
+const TASK_MAX_COST_USD = 1;
 
 const worker = new Worker<TaskJob>(
   TASK_QUEUE,
@@ -44,11 +47,14 @@ const worker = new Worker<TaskJob>(
       },
     };
 
+    // the first start, kept across retries and resumes, so crashing can't buy a task extra time
+    const startedAt = task.startedAt ?? new Date();
+    const limits = { deadline: startedAt.getTime() + TASK_TIME_LIMIT_MS, maxCostUsd: TASK_MAX_COST_USD };
+
     console.log(`[worker] Starting task ${task.id} (attempt ${job.attemptsMade + 1}): ${task.prompt}`);
     await prisma.task.update({
       where: { id: task.id },
-      // keep the first start time when this run is a retry or resume
-      data: { status: 'RUNNING', startedAt: task.startedAt ?? new Date(), error: null },
+      data: { status: 'RUNNING', startedAt, error: null },
     });
     await emit('status', 'RUNNING');
 
@@ -58,7 +64,7 @@ const worker = new Worker<TaskJob>(
         repoName: task.repoName,
         prompt: task.prompt,
         installationId: task.installationId,
-      }, emit, checkpointing);
+      }, emit, checkpointing, limits);
       // the model's final content is usually a string, but can be a list of content parts
       const result = typeof answer === 'string' ? answer : JSON.stringify(answer ?? null);
 
@@ -72,8 +78,10 @@ const worker = new Worker<TaskJob>(
     } catch (err) {
       const attempts = job.opts.attempts ?? 1;
       const isLastAttempt = job.attemptsMade + 1 >= attempts;
+      // a limit is permanent: retrying would hit the same wall
+      const permanent = err instanceof TaskLimitError;
 
-      if (isLastAttempt) {
+      if (isLastAttempt || permanent) {
         await prisma.task.update({
           where: { id: task.id },
           data: { status: 'FAILED', error: String(err), finishedAt: new Date() },
@@ -91,8 +99,9 @@ const worker = new Worker<TaskJob>(
         await emit('status', 'QUEUED');
         console.error(`[worker] Attempt ${job.attemptsMade + 1} failed for task ${task.id}, retrying:`, err);
       }
-      // rethrow so BullMQ schedules the retry, or marks the job failed after the last attempt
-      throw err;
+      // rethrow so BullMQ schedules the retry, or marks the job failed after the last attempt;
+      // UnrecoverableError tells BullMQ to skip the remaining attempts
+      throw permanent ? new UnrecoverableError(err.message) : err;
     }
   },
   {

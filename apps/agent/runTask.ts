@@ -48,6 +48,18 @@ export type Checkpoint = {
   iteration: number;
   // the git branch the agent was on, so the resume lands on the same branch
   branch: string;
+  // dollars spent so far, so a resume doesn't reset the cost meter
+  spentUsd: number;
+};
+
+// a limit was hit: retrying would hit the same wall, so the worker fails the task right away
+export class TaskLimitError extends Error {}
+
+export type TaskLimits = {
+  // stop after this moment (ms since 1970), counted from the task's first start
+  deadline: number;
+  // stop once the LLM calls for this task have cost more than this many dollars
+  maxCostUsd: number;
 };
 
 // the caller decides where checkpoints are stored; runTask only says when to save
@@ -66,6 +78,9 @@ type TaskContext = {
   subAgentCount: number;
   emit: EmitEvent;
   checkpointing?: Checkpointing;
+  limits?: TaskLimits;
+  // dollars spent on LLM calls so far (main agent + sub-agents + summaries)
+  spentUsd: number;
 };
 
 const baseTools: ChatFunctionTool[] = [
@@ -91,15 +106,17 @@ const baseTools: ChatFunctionTool[] = [
     function: {
       name: 'read_file',
       description:
-        'Reads the file at the given path',
+        'Reads one or more files and returns their contents',
       parameters: {
         type: 'object',
         properties: {
-          path: {
-            type: 'string'
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'One or more file paths. Read several related files in one call.',
           },
         },
-        required: ['path'],
+        required: ['paths'],
       },
     },
   },
@@ -166,17 +183,20 @@ async function runBash(ctx: TaskContext, command: string) {
   }
 }
 
-async function readFile(ctx: TaskContext, path: string) {
-  try {
-    const content = await ctx.sandbox.files.read(resolve(ctx.repoPath, path));
-    return { exitCode: 0, stdout: truncate(content), stderr: '' };
-  } catch (err) {
-    return { exitCode: 1, stdout: '', stderr: String(err) };
-  }
+// reads all the files at the same time; one bad path doesn't fail the others
+async function readFiles(ctx: TaskContext, paths: string[]) {
+  const parts = await Promise.all(paths.map(async (path) => {
+    try {
+      return `=== ${path} ===\n${await ctx.sandbox.files.read(resolve(ctx.repoPath, path))}`;
+    } catch (err) {
+      return `=== ${path} ===\nError: ${String(err)}`;
+    }
+  }));
+  return { exitCode: 0, stdout: truncate(parts.join('\n\n')), stderr: '' };
 }
 
 function buildSystemPrompt(task: Task, repoPath: string) {
-  return `You are a helpful coding agent running inside a sandbox. Use the bash and read_file tools to explore files before answering questions about them. Keep tool output small: never list files recursively with ls -R; to see the project layout use find . -not -path '*/node_modules/*' -not -path './.git/*' -type f, and search with grep -r --exclude-dir=node_modules. For difficult, self-contained subtasks (deep investigations, tracing logic across many files), delegate to the sub_agent tool with a complete task description. The working directory is ${repoPath}, a clone of ${task.repoOwner}/${task.repoName}. Git is authenticated, so you can push branches to origin. To open a pull request, push a new branch (never push to the default branch) and call the GitHub API with the token in $GITHUB_TOKEN, e.g. curl -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/${task.repoOwner}/${task.repoName}/pulls -d '{"title":"...","head":"<branch>","base":"<default branch>","body":"..."}'. Never print or log the token.`;
+  return `You are a helpful coding agent running inside a sandbox. Use the bash and read_file tools to explore files before answering questions about them. Keep tool output small: never list files recursively with ls -R; to see the project layout use find . -not -path '*/node_modules/*' -not -path './.git/*' -type f, and search with grep -r --exclude-dir=node_modules. For difficult, self-contained subtasks (deep investigations, tracing logic across many files), delegate to the sub_agent tool with a complete task description. Read several files in one read_file call, and call several tools in one turn when they don't depend on each other: every turn re-sends the whole conversation, so fewer turns cost less. The working directory is ${repoPath}, a clone of ${task.repoOwner}/${task.repoName}. Git is authenticated, so you can push branches to origin. To open a pull request, push a new branch (never push to the default branch) and call the GitHub API with the token in $GITHUB_TOKEN, e.g. curl -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/${task.repoOwner}/${task.repoName}/pulls -d '{"title":"...","head":"<branch>","base":"<default branch>","body":"..."}'. Never print or log the token.`;
 }
 
 async function callLLM(messages: ChatMessages[], tools: ChatFunctionTool[]): Promise<ChatResult> {
@@ -234,9 +254,11 @@ async function runTool(ctx: TaskContext, toolCall: ChatToolCall, tools: ChatFunc
       await ctx.emit('tool', `bash $ ${command}`);
       return runBash(ctx, command);
     }
-    const { path } = JSON.parse(toolCall.function.arguments) as { path: string };
-    await ctx.emit('tool', `read_file ${path}`);
-    return readFile(ctx, path);
+    // a resumed conversation may still use the old single-path form
+    const { paths, path } = JSON.parse(toolCall.function.arguments) as { paths?: string[]; path?: string };
+    const files = paths ?? (path ? [path] : []);
+    await ctx.emit('tool', `read_file ${files.join(', ')}`);
+    return readFiles(ctx, files);
   };
 
   try {
@@ -255,15 +277,49 @@ async function getToolResponse(ctx: TaskContext, toolCall: ChatToolCall, tools: 
 }
 
 const MAX_CONTEXT_TOKENS = 100_000;
+// compaction (free, reversible) starts here; summarization (lossy) at MAX_CONTEXT_TOKENS is the last resort
+const COMPACT_AT_TOKENS = 50_000;
+// the most recent tool outputs are kept, since the agent is probably still using them
+const KEEP_RECENT_TOOL_OUTPUTS = 10;
+const COMPACTED_OUTPUT = '[Old tool output removed to save context. Run the command or read the file again if you need it.]';
+
+// replaces old bash/read_file outputs with a short note and returns how many were removed.
+// The tool message itself stays, because every tool call needs an answer with its toolCallId.
+// Sub-agent reports are kept: unlike a file, they can't be fetched again.
+function compactToolOutputs(messages: ChatMessages[]) {
+  // which tool each result belongs to, so sub-agent reports can be skipped
+  const toolNames = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls ?? []) {
+        toolNames.set(call.id, call.function.name);
+      }
+    }
+  }
+
+  const compactable = messages
+    .map((message, index) => ({ message, index }))
+    .filter(({ message }) =>
+      message.role === 'tool' &&
+      toolNames.get(message.toolCallId) !== 'sub_agent' &&
+      message.content !== COMPACTED_OUTPUT);
+
+  const old = compactable.slice(0, -KEEP_RECENT_TOOL_OUTPUTS);
+  for (const { message, index } of old) {
+    messages[index] = { ...message, content: COMPACTED_OUTPUT };
+  }
+  return old.length;
+}
 // system prompt + original user task are always kept verbatim
 const PINNED_MESSAGE_COUNT = 2;
 
+// returns what the summary call cost, so it counts toward the task's budget
 async function summarizeMessages(messages: ChatMessages[]) {
   const pinned = messages.slice(0, PINNED_MESSAGE_COUNT);
   const history = messages.slice(PINNED_MESSAGE_COUNT);
 
   if (history.length === 0) {
-    return;
+    return 0;
   }
 
   console.log(`Summarizing ${history.length} messages...`);
@@ -300,6 +356,7 @@ async function summarizeMessages(messages: ChatMessages[]) {
     role: 'user',
     content: `Summary of your progress so far (earlier messages were compacted to save context):\n\n${typeof summary === 'string' ? summary : JSON.stringify(summary)}\n\nContinue the task from here.`,
   });
+  return result.usage?.cost ?? 0;
 }
 
 // CommandExitError's message is only "exit status N"; the real reason is in its stderr
@@ -343,11 +400,24 @@ async function saveCheckpoint(ctx: TaskContext, messages: ChatMessages[], iterat
     // code first: if saving the messages then fails, the agent just remembers a bit less than its files show.
     // The other order could leave it "remembering" edits that were never saved.
     const branch = await pushCodeCheckpoint(ctx, checkpointing.wipBranch);
-    await checkpointing.save({ messages, iteration, branch });
+    await checkpointing.save({ messages, iteration, branch, spentUsd: ctx.spentUsd });
     await ctx.emit('log', `Checkpoint saved (iteration ${iteration})`);
   } catch (err) {
     // a failed checkpoint must not kill the task; it just keeps going without a fresh save point
     await ctx.emit('log', `Checkpoint failed: ${describeError(err)}`);
+  }
+}
+
+// checked at the start of every iteration, for the main agent and every sub-agent
+function checkLimits(ctx: TaskContext) {
+  if (!ctx.limits) {
+    return;
+  }
+  if (Date.now() > ctx.limits.deadline) {
+    throw new TaskLimitError('Time limit reached');
+  }
+  if (ctx.spentUsd > ctx.limits.maxCostUsd) {
+    throw new TaskLimitError(`Cost limit reached ($${ctx.spentUsd.toFixed(2)} of $${ctx.limits.maxCostUsd})`);
   }
 }
 
@@ -357,10 +427,14 @@ async function runAgent(ctx: TaskContext, messages: ChatMessages[], depth: numbe
   let iterationCount = startIteration;
 
   while (iterationCount < maxIterations) {
+    checkLimits(ctx);
     iterationCount++;
     const response = await callLLM(messages, tools);
     const contextTokens = (response.usage?.promptTokens ?? 0) + (response.usage?.completionTokens ?? 0);
-    console.log(`[${label}] Iteration ${iterationCount}: context ${contextTokens} tokens`);
+    const cachedTokens = response.usage?.promptTokensDetails?.cachedTokens ?? 0;
+    const cost = response.usage?.cost ?? 0;
+    ctx.spentUsd += cost;
+    console.log(`[${label}] Iteration ${iterationCount}: context ${contextTokens} tokens | cached ${cachedTokens} | $${cost.toFixed(4)}`);
     const choice = response.choices[0];
 
     if (!choice) {
@@ -378,8 +452,14 @@ async function runAgent(ctx: TaskContext, messages: ChatMessages[], depth: numbe
     }
 
     if (contextTokens > MAX_CONTEXT_TOKENS) {
+      // last resort: compaction wasn't enough
       await ctx.emit('log', 'Context is getting long, summarizing...');
-      await summarizeMessages(messages);
+      ctx.spentUsd += await summarizeMessages(messages);
+    } else if (contextTokens > COMPACT_AT_TOKENS) {
+      const removed = compactToolOutputs(messages);
+      if (removed > 0) {
+        await ctx.emit('log', `Compacted ${removed} old tool outputs`);
+      }
     }
 
     // end of an iteration: every tool call has its result, so this is a clean point to continue from.
@@ -433,6 +513,8 @@ async function prepareRun(ctx: TaskContext, task: Task, repoUrl: string) {
           content: `You were interrupted (the worker restarted) and resumed from your last checkpoint. Your files are restored and your uncommitted edits are staged. Run git status to see where you are. Your most recent steps may be lost, so check before repeating side effects: before pushing or opening a pull request, check whether the branch or PR already exists (git ls-remote origin, or GET https://api.github.com/repos/${task.repoOwner}/${task.repoName}/pulls?head=${task.repoOwner}:<branch>).`,
         },
       ];
+      // old checkpoints have no spentUsd yet
+      ctx.spentUsd = saved.spentUsd ?? 0;
       return { messages, startIteration: saved.iteration };
     } catch (err) {
       // e.g. the wip branch was deleted; starting over is better than failing
@@ -457,7 +539,7 @@ async function prepareRun(ctx: TaskContext, task: Task, repoUrl: string) {
   return { messages, startIteration: 0 };
 }
 
-export async function runTask(task: Task, emit: EmitEvent, checkpointing?: Checkpointing) {
+export async function runTask(task: Task, emit: EmitEvent, checkpointing?: Checkpointing, limits?: TaskLimits) {
   const repoUrl = `https://github.com/${task.repoOwner}/${task.repoName}`;
   const repoPath = `/home/user/${task.repoName}`;
 
@@ -476,7 +558,7 @@ export async function runTask(task: Task, emit: EmitEvent, checkpointing?: Check
   console.log(`It took ${(Date.now() - startTime) / 1000} seconds to start the sandbox`);
   console.log(`Sandbox started: ${sandbox.sandboxId}`);
 
-  const ctx: TaskContext = { sandbox, repoPath, subAgentCount: 0, emit, checkpointing };
+  const ctx: TaskContext = { sandbox, repoPath, subAgentCount: 0, emit, checkpointing, limits, spentUsd: 0 };
 
   // finally runs even if anything above throws, so the sandbox and token are always cleaned up
   try {
@@ -501,6 +583,8 @@ export async function runTask(task: Task, emit: EmitEvent, checkpointing?: Check
 
     return answer;
   } finally {
+    // shown for failed tasks too, since they cost money as well
+    await emit('log', `Task cost $${ctx.spentUsd.toFixed(4)}`);
     console.log('Cleaning up...');
     await sandbox.kill().catch((err) => console.error('Failed to kill sandbox:', err));
     await revokeInstallationToken(githubToken.token).catch((err) => console.error('Failed to revoke token:', err));

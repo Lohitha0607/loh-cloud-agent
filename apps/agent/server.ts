@@ -15,6 +15,9 @@ if (!REDIS_URL) {
 
 const PORT = Number(process.env.PORT ?? 3000);
 
+// how many QUEUED + RUNNING tasks one installation may have at once (per user once users exist)
+const MAX_ACTIVE_TASKS = 3;
+
 type CreateTaskBody = {
   repoOwner: string;
   repoName: string;
@@ -76,17 +79,39 @@ const server = Bun.serve({
           return Response.json({ error: 'repoOwner, repoName and prompt are required strings' }, { status: 400 });
         }
 
-        const task = await prisma.task.create({
-          data: {
-            repoOwner: body.repoOwner,
-            repoName: body.repoName,
-            prompt: body.prompt,
-            // until the GitHub install flow exists, every task uses the one installation from .env
-            installationId: GITHUB_INSTALLATION_ID,
-            // set before adding the job, so a fast worker's RUNNING can never be overwritten by QUEUED
-            status: 'QUEUED',
-          },
+        // count + create as one unit, so two requests at the same instant can't both squeeze past the limit
+        const task = await prisma.$transaction(async (tx) => {
+          // only one request per installation gets past this line at a time; released when the transaction ends.
+          // hashtext turns the id into the lock's number, so different installations don't block each other
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${GITHUB_INSTALLATION_ID}))`;
+
+          const active = await tx.task.count({
+            where: { installationId: GITHUB_INSTALLATION_ID, status: { in: ['QUEUED', 'RUNNING'] } },
+          });
+
+          if (active >= MAX_ACTIVE_TASKS) {
+            return null;
+          }
+
+          return tx.task.create({
+            data: {
+              repoOwner: body.repoOwner,
+              repoName: body.repoName,
+              prompt: body.prompt,
+              // until the GitHub install flow exists, every task uses the one installation from .env
+              installationId: GITHUB_INSTALLATION_ID,
+              // set before adding the job, so a fast worker's RUNNING can never be overwritten by QUEUED
+              status: 'QUEUED',
+            },
+          });
         });
+
+        if (!task) {
+          return Response.json(
+            { error: `You already have ${MAX_ACTIVE_TASKS} tasks queued or running. Wait for one to finish.` },
+            { status: 429 },
+          );
+        }
 
         // if the API crashes right here, the task stays QUEUED with no job; the sweeper in the worker re-queues it
         try {
