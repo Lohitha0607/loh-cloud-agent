@@ -30,4 +30,21 @@ model Task {
   updatedAt      DateTime   @updatedAt
   startedAt      DateTime?
   finishedAt     DateTime?
+  // last save point: the conversation + how far along it was; null = no checkpoint yet
+  checkpoint     Json?
+  events         TaskEvent[]
+}
+
+// one row per thing that happened during a task: the history a late viewer reads
+model TaskEvent {
+  // autoincrement ids double as the order events happened in
+  id        Int      @id @default(autoincrement())
+  taskId    String
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  type      String
+  message   String
+  createdAt DateTime @default(now())
+
+  // "all events of one task, in order" stays fast as the table grows
+  @@index([taskId, id])
 }

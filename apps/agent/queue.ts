@@ -23,3 +23,15 @@ export function createRedisConnection() {
 export const taskQueue = new Queue<TaskJob>(TASK_QUEUE, {
   connection: createRedisConnection(),
 });
+
+// the one way to queue a task, shared by the API and the sweeper.
+// jobId = task id makes this idempotent: adding the same task again is ignored while its job exists.
+// with checkpoints a retry continues instead of starting over, so retrying is safe;
+// exponential backoff waits 10s, then 20s, giving a flaky API time to recover
+export async function enqueueTask(taskId: string) {
+  await taskQueue.add('run', { taskId }, {
+    jobId: taskId,
+    attempts: 3,
+    backoff: { type: 'exponential', delay: 10_000 },
+  });
+}

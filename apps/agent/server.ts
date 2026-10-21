@@ -1,10 +1,16 @@
+import type { ServerWebSocket } from 'bun';
 import { prisma } from './db';
-import { taskQueue } from './queue';
+import { taskChannel } from './events';
+import { enqueueTask } from './queue';
 
-const { GITHUB_INSTALLATION_ID } = process.env;
+const { GITHUB_INSTALLATION_ID, REDIS_URL } = process.env;
 
 if (!GITHUB_INSTALLATION_ID) {
   throw new Error('Set GITHUB_INSTALLATION_ID in apps/agent/.env');
+}
+
+if (!REDIS_URL) {
+  throw new Error('Set REDIS_URL in apps/agent/.env');
 }
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -26,6 +32,37 @@ function isCreateTaskBody(body: unknown): body is CreateTaskBody {
     typeof repoName === 'string' && repoName.length > 0 &&
     typeof prompt === 'string' && prompt.length > 0
   );
+}
+
+// a subscribed Redis connection can only listen, so the API gets its own one just for this
+const subscriber = new Bun.RedisClient(REDIS_URL);
+
+// what the server remembers about each open tab
+type WatcherData = {
+  taskId: string;
+  // highest event id sent to this tab, so an event that comes from both history and live is sent once
+  lastSentId: number;
+  // live events that arrived while this tab's history was still loading; null once history is sent
+  pending: string[] | null;
+};
+
+type TaskWatch = {
+  tabs: Set<ServerWebSocket<WatcherData>>;
+  // resolves once Redis is listening; a second tab waits on it so it can't read history too early
+  subscribed: Promise<number>;
+};
+
+// one entry per task someone is watching: one Redis subscription, shared by all its tabs
+const watches = new Map<string, TaskWatch>();
+
+// send an event to one tab, skipping anything it already has
+function sendEvent(ws: ServerWebSocket<WatcherData>, raw: string) {
+  const { id } = JSON.parse(raw) as { id: number };
+  if (id <= ws.data.lastSentId) {
+    return;
+  }
+  ws.data.lastSentId = id;
+  ws.send(raw);
 }
 
 const server = Bun.serve({
@@ -51,10 +88,9 @@ const server = Bun.serve({
           },
         });
 
+        // if the API crashes right here, the task stays QUEUED with no job; the sweeper in the worker re-queues it
         try {
-          // jobId = task id, so the same task can never be queued twice;
-          // attempts: 1 because without checkpoints a retry would start over (and could open a duplicate PR)
-          await taskQueue.add('run', { taskId: task.id }, { jobId: task.id, attempts: 1 });
+          await enqueueTask(task.id);
         } catch (err) {
           await prisma.task.update({
             where: { id: task.id },
@@ -77,6 +113,80 @@ const server = Bun.serve({
 
         return Response.json(task);
       },
+    },
+
+    '/tasks/:id/events': async (req, server) => {
+      const task = await prisma.task.findUnique({ where: { id: req.params.id }, select: { id: true } });
+
+      if (!task) {
+        return Response.json({ error: 'Task not found' }, { status: 404 });
+      }
+
+      // switch this HTTP connection to a WebSocket; data becomes ws.data
+      if (server.upgrade(req, { data: { taskId: task.id, lastSentId: 0, pending: [] } })) {
+        return;
+      }
+
+      return Response.json({ error: 'Expected a WebSocket connection' }, { status: 426 });
+    },
+  },
+
+  websocket: {
+    data: {} as WatcherData,
+
+    async open(ws) {
+      const { taskId } = ws.data;
+
+      // 1) subscribe first (only the first tab really subscribes; later tabs reuse it)
+      let watch = watches.get(taskId);
+      if (!watch) {
+        const tabs = new Set<ServerWebSocket<WatcherData>>();
+        const subscribed = subscriber.subscribe(taskChannel(taskId), (raw) => {
+          for (const tab of tabs) {
+            // still loading history? hold it. Otherwise send it now.
+            if (tab.data.pending) {
+              tab.data.pending.push(raw);
+            } else {
+              sendEvent(tab, raw);
+            }
+          }
+        });
+        watch = { tabs, subscribed };
+        watches.set(taskId, watch);
+      }
+      watch.tabs.add(ws);
+      await watch.subscribed;
+
+      // 2) then read history: no gap is possible, at worst duplicates (sendEvent skips them)
+      const history = await prisma.taskEvent.findMany({ where: { taskId }, orderBy: { id: 'asc' } });
+      for (const event of history) {
+        sendEvent(ws, JSON.stringify(event));
+      }
+
+      // 3) send whatever arrived live while history was loading, then switch to live mode
+      const pending = ws.data.pending ?? [];
+      ws.data.pending = null;
+      for (const raw of pending) {
+        sendEvent(ws, raw);
+      }
+    },
+
+    // this stream only goes server -> browser, so messages from the browser are ignored
+    message() {},
+
+    close(ws) {
+      const { taskId } = ws.data;
+      const watch = watches.get(taskId);
+      if (!watch) {
+        return;
+      }
+      watch.tabs.delete(ws);
+
+      // last tab left: stop listening to this task
+      if (watch.tabs.size === 0) {
+        watches.delete(taskId);
+        subscriber.unsubscribe(taskChannel(taskId)).catch((err) => console.error('[ws] Unsubscribe failed:', err));
+      }
     },
   },
 

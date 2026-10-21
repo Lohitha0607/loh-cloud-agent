@@ -37,11 +37,35 @@ export type Task = {
   installationId: string;
 };
 
+// what kind of thing happened during a task
+export type TaskEventType = 'status' | 'log' | 'tool' | 'answer' | 'error';
+// the agent only says what happened; the caller decides where it goes (Postgres + Redis, the console...)
+export type EmitEvent = (type: TaskEventType, message: string) => Promise<void>;
+
+// what's needed to continue a task after a crash
+export type Checkpoint = {
+  messages: ChatMessages[];
+  iteration: number;
+  // the git branch the agent was on, so the resume lands on the same branch
+  branch: string;
+};
+
+// the caller decides where checkpoints are stored; runTask only says when to save
+export type Checkpointing = {
+  // the code is saved to this branch on GitHub, e.g. wip/<task id>
+  wipBranch: string;
+  // the last save, if this run is a resume
+  saved: Checkpoint | null;
+  save: (checkpoint: Checkpoint) => Promise<void>;
+};
+
 // state that belongs to one running task; passed down so parallel tasks never share a sandbox
 type TaskContext = {
   sandbox: Sandbox;
   repoPath: string;
   subAgentCount: number;
+  emit: EmitEvent;
+  checkpointing?: Checkpointing;
 };
 
 const baseTools: ChatFunctionTool[] = [
@@ -192,14 +216,14 @@ async function runTool(ctx: TaskContext, toolCall: ChatToolCall, tools: ChatFunc
     }
     ctx.subAgentCount++;
     const { task } = JSON.parse(toolCall.function.arguments) as { task: string };
-    console.log(`Tool: SubAgent (level ${depth + 1}, #${ctx.subAgentCount}) > ${task}`);
+    await ctx.emit('tool', `sub_agent (level ${depth + 1}, #${ctx.subAgentCount}) > ${task}`);
     return { result: await runSubAgent(ctx, task, depth + 1) };
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<{ stdout: string }>((resolve) => {
     timer = setTimeout(() => {
-      console.log('timeout received');
+      void ctx.emit('log', `Tool ${name} timed out after 30s`);
       resolve({ stdout: 'Timeout while running the tool' });
     }, 30000);
   });
@@ -207,11 +231,11 @@ async function runTool(ctx: TaskContext, toolCall: ChatToolCall, tools: ChatFunc
   const run = async () => {
     if (name === 'bash') {
       const { command } = JSON.parse(toolCall.function.arguments) as { command: string };
-      console.log(`Tool: Bash $ ${command}`);
+      await ctx.emit('tool', `bash $ ${command}`);
       return runBash(ctx, command);
     }
     const { path } = JSON.parse(toolCall.function.arguments) as { path: string };
-    console.log(`Tool: ReadFile ${path}`);
+    await ctx.emit('tool', `read_file ${path}`);
     return readFile(ctx, path);
   };
 
@@ -278,9 +302,59 @@ async function summarizeMessages(messages: ChatMessages[]) {
   });
 }
 
-async function runAgent(ctx: TaskContext, messages: ChatMessages[], depth: number, maxIterations: number, label: string) {
+// CommandExitError's message is only "exit status N"; the real reason is in its stderr
+function describeError(err: unknown) {
+  if (err instanceof CommandExitError) {
+    return `${err.message}: ${err.stderr.trim() || err.stdout.trim()}`;
+  }
+  return String(err);
+}
+
+// the main agent saves a checkpoint every this many iterations
+const CHECKPOINT_EVERY = 5;
+
+// pushes the current files (including uncommitted edits) to the wip branch, without touching
+// the agent's own branch, commits or staging area; returns the agent's current branch name
+async function pushCodeCheckpoint(ctx: TaskContext, wipBranch: string) {
+  const result = await ctx.sandbox.commands.run(
+    [
+      // work on a copy of git's staging area so the agent's real one is left alone
+      'cp .git/index /tmp/checkpoint-index',
+      'export GIT_INDEX_FILE=/tmp/checkpoint-index',
+      'git add -A',
+      // snapshot the files as a commit on top of HEAD, without moving any branch
+      'commit=$(git commit-tree $(git write-tree) -p HEAD -m "checkpoint")',
+      `git push -f -q origin $commit:refs/heads/${wipBranch}`,
+      'git rev-parse --abbrev-ref HEAD',
+    ].join(' && '),
+    { cwd: ctx.repoPath, timeoutMs: 60_000 },
+  );
+  return result.stdout.trim();
+}
+
+async function saveCheckpoint(ctx: TaskContext, messages: ChatMessages[], iteration: number) {
+  const { checkpointing } = ctx;
+
+  if (!checkpointing) {
+    return;
+  }
+
+  try {
+    // code first: if saving the messages then fails, the agent just remembers a bit less than its files show.
+    // The other order could leave it "remembering" edits that were never saved.
+    const branch = await pushCodeCheckpoint(ctx, checkpointing.wipBranch);
+    await checkpointing.save({ messages, iteration, branch });
+    await ctx.emit('log', `Checkpoint saved (iteration ${iteration})`);
+  } catch (err) {
+    // a failed checkpoint must not kill the task; it just keeps going without a fresh save point
+    await ctx.emit('log', `Checkpoint failed: ${describeError(err)}`);
+  }
+}
+
+async function runAgent(ctx: TaskContext, messages: ChatMessages[], depth: number, maxIterations: number, label: string, startIteration = 0) {
   const tools = toolsForDepth(depth);
-  let iterationCount = 0;
+  // a resumed task keeps counting from its checkpoint, so the iteration limit still holds
+  let iterationCount = startIteration;
 
   while (iterationCount < maxIterations) {
     iterationCount++;
@@ -304,7 +378,14 @@ async function runAgent(ctx: TaskContext, messages: ChatMessages[], depth: numbe
     }
 
     if (contextTokens > MAX_CONTEXT_TOKENS) {
+      await ctx.emit('log', 'Context is getting long, summarizing...');
       await summarizeMessages(messages);
+    }
+
+    // end of an iteration: every tool call has its result, so this is a clean point to continue from.
+    // Only the main agent saves; a crash inside a sub-agent resumes here and the sub-agent runs again.
+    if (depth === 0 && iterationCount % CHECKPOINT_EVERY === 0) {
+      await saveCheckpoint(ctx, messages, iterationCount);
     }
   }
 
@@ -332,16 +413,60 @@ async function runSubAgent(ctx: TaskContext, task: string, depth: number) {
 }
 
 // runs one task end to end: token -> sandbox -> clone -> agent loop -> cleanup; returns the final answer
-export async function runTask(task: Task) {
+// clones the repo and builds the starting messages: from the last checkpoint if there is one, else fresh
+async function prepareRun(ctx: TaskContext, task: Task, repoUrl: string) {
+  const { sandbox, repoPath, checkpointing, emit } = ctx;
+  const saved = checkpointing?.saved;
+
+  if (checkpointing && saved) {
+    await emit('log', `Resuming from checkpoint (iteration ${saved.iteration})...`);
+    try {
+      // depth 2 = the checkpoint commit and the one under it, so the checkpoint commit can be undone
+      await sandbox.commands.run(`git clone --depth 2 --branch ${checkpointing.wipBranch} ${repoUrl} ${repoPath}`, { timeoutMs: 120_000 });
+      // turn the checkpoint commit back into staged edits, on the branch the agent was using
+      await sandbox.commands.run(`git reset -q --soft HEAD~1 && git checkout -q -B ${saved.branch}`, { cwd: repoPath });
+
+      const messages: ChatMessages[] = [
+        ...saved.messages,
+        {
+          role: 'user',
+          content: `You were interrupted (the worker restarted) and resumed from your last checkpoint. Your files are restored and your uncommitted edits are staged. Run git status to see where you are. Your most recent steps may be lost, so check before repeating side effects: before pushing or opening a pull request, check whether the branch or PR already exists (git ls-remote origin, or GET https://api.github.com/repos/${task.repoOwner}/${task.repoName}/pulls?head=${task.repoOwner}:<branch>).`,
+        },
+      ];
+      return { messages, startIteration: saved.iteration };
+    } catch (err) {
+      // e.g. the wip branch was deleted; starting over is better than failing
+      await emit('log', `Could not restore checkpoint, starting fresh: ${describeError(err)}`);
+      await sandbox.commands.run(`rm -rf ${repoPath}`);
+    }
+  }
+
+  await emit('log', `Cloning ${repoUrl}...`);
+  await sandbox.commands.run(`git clone --depth 1 ${repoUrl} ${repoPath}`, { timeoutMs: 120_000 });
+
+  const messages: ChatMessages[] = [
+    {
+      role: 'system',
+      content: buildSystemPrompt(task, repoPath),
+    },
+    {
+      role: 'user',
+      content: task.prompt,
+    },
+  ];
+  return { messages, startIteration: 0 };
+}
+
+export async function runTask(task: Task, emit: EmitEvent, checkpointing?: Checkpointing) {
   const repoUrl = `https://github.com/${task.repoOwner}/${task.repoName}`;
   const repoPath = `/home/user/${task.repoName}`;
 
-  console.log('Minting GitHub installation token...');
+  await emit('log', 'Minting GitHub installation token...');
   const githubToken = await createInstallationToken(githubApp, task.installationId, task.repoName);
   const botIdentity = await getAppBotIdentity(githubApp, githubToken.token);
   console.log(`GitHub token expires at ${githubToken.expiresAt}`);
 
-  console.log('Starting sandbox...');
+  await emit('log', 'Starting sandbox...');
   const startTime = Date.now();
   // gh and the credential helper below both read the token from the environment
   const sandbox = await Sandbox.create({
@@ -351,7 +476,7 @@ export async function runTask(task: Task) {
   console.log(`It took ${(Date.now() - startTime) / 1000} seconds to start the sandbox`);
   console.log(`Sandbox started: ${sandbox.sandboxId}`);
 
-  const ctx: TaskContext = { sandbox, repoPath, subAgentCount: 0 };
+  const ctx: TaskContext = { sandbox, repoPath, subAgentCount: 0, emit, checkpointing };
 
   // finally runs even if anything above throws, so the sandbox and token are always cleaned up
   try {
@@ -364,21 +489,17 @@ export async function runTask(task: Task) {
       ].join(' && '),
     );
 
-    console.log(`Cloning ${repoUrl}...`);
-    await sandbox.commands.run(`git clone --depth 1 ${repoUrl} ${repoPath}`, { timeoutMs: 120_000 });
+    const { messages, startIteration } = await prepareRun(ctx, task, repoUrl);
+    const answer = await runAgent(ctx, messages, 0, 50, 'main', startIteration);
 
-    const messages: ChatMessages[] = [
-      {
-        role: 'system',
-        content: buildSystemPrompt(task, repoPath),
-      },
-      {
-        role: 'user',
-        content: task.prompt,
-      },
-    ];
+    // a finished task needs no save point
+    if (checkpointing) {
+      await sandbox.commands
+        .run(`git push -q origin --delete ${checkpointing.wipBranch}`, { cwd: repoPath })
+        .catch(() => {});
+    }
 
-    return await runAgent(ctx, messages, 0, 50, 'main');
+    return answer;
   } finally {
     console.log('Cleaning up...');
     await sandbox.kill().catch((err) => console.error('Failed to kill sandbox:', err));
