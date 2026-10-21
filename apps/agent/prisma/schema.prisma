@@ -32,7 +32,45 @@ model Task {
   finishedAt     DateTime?
   // last save point: the conversation + how far along it was; null = no checkpoint yet
   checkpoint     Json?
+  // who created it; old tasks from before sign-in have none
+  userId         String?
+  user           User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
   events         TaskEvent[]
+
+  @@index([userId, status])
+}
+
+// someone who signed in with GitHub
+model User {
+  id        String    @id @default(uuid())
+  // GitHub's id never changes; the login (username) can be renamed, so it's updated on every sign-in
+  githubId  Int       @unique
+  login     String
+  createdAt DateTime  @default(now())
+  sessions      Session[]
+  tasks         Task[]
+  installations Installation[]
+}
+
+// one place the GitHub App is installed (a user account or an org), and who may use it
+model Installation {
+  // GitHub's installation id, as a string to match Task.installationId
+  id           String @id
+  // the account it's installed on: the repoOwner a task must match
+  accountLogin String
+  users        User[]
+}
+
+// one signed-in browser
+model Session {
+  // a hash of the cookie value; the real value only lives in the browser
+  id        String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
 
 // one row per thing that happened during a task: the history a late viewer reads

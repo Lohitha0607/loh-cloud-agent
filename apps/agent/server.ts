@@ -1,13 +1,19 @@
 import type { ServerWebSocket } from 'bun';
+import { createSession, deleteSession, getUser, randomToken, SESSION_COOKIE } from './auth';
 import { prisma } from './db';
 import { taskChannel } from './events';
+import { exchangeOAuthCode, getGitHubUser, getUserInstallations } from './github';
 import { enqueueTask } from './queue';
 
-const { GITHUB_INSTALLATION_ID, REDIS_URL } = process.env;
+const { REDIS_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_APP_SLUG, APP_URL } = process.env;
 
-if (!GITHUB_INSTALLATION_ID) {
-  throw new Error('Set GITHUB_INSTALLATION_ID in apps/agent/.env');
+if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET || !GITHUB_APP_SLUG || !APP_URL) {
+  throw new Error('Set GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_APP_SLUG and APP_URL in apps/agent/.env');
 }
+
+const OAUTH_CALLBACK_URL = `${APP_URL}/auth/callback`;
+// cookies only travel over https in production; localhost is plain http
+const cookieOptions = { httpOnly: true, secure: APP_URL.startsWith('https://'), sameSite: 'lax', path: '/' } as const;
 
 if (!REDIS_URL) {
   throw new Error('Set REDIS_URL in apps/agent/.env');
@@ -15,8 +21,12 @@ if (!REDIS_URL) {
 
 const PORT = Number(process.env.PORT ?? 3000);
 
-// how many QUEUED + RUNNING tasks one installation may have at once (per user once users exist)
+// how many QUEUED + RUNNING tasks one user may have at once
 const MAX_ACTIVE_TASKS = 3;
+
+const notSignedIn = () => Response.json({ error: 'Not signed in' }, { status: 401 });
+// someone else's task looks exactly like a missing one, so task ids can't be probed
+const taskNotFound = () => Response.json({ error: 'Task not found' }, { status: 404 });
 
 type CreateTaskBody = {
   repoOwner: string;
@@ -71,22 +81,140 @@ function sendEvent(ws: ServerWebSocket<WatcherData>, raw: string) {
 const server = Bun.serve({
   port: PORT,
   routes: {
+    '/auth/login': (req) => {
+      // CSRF protection: remember a random value and check that GitHub sends the same one back
+      const state = randomToken();
+      req.cookies.set('oauth_state', state, { ...cookieOptions, maxAge: 10 * 60 });
+
+      const url = new URL('https://github.com/login/oauth/authorize');
+      url.searchParams.set('client_id', GITHUB_CLIENT_ID);
+      url.searchParams.set('redirect_uri', OAUTH_CALLBACK_URL);
+      url.searchParams.set('state', state);
+      return Response.redirect(url.toString(), 302);
+    },
+
+    // starts an install from our side, so it carries a state value like a normal sign-in;
+    // with "Request user authorization during installation" on, GitHub comes back to /auth/callback
+    '/github/install': (req) => {
+      const state = randomToken();
+      req.cookies.set('oauth_state', state, { ...cookieOptions, maxAge: 10 * 60 });
+      return Response.redirect(`https://github.com/apps/${GITHUB_APP_SLUG}/installations/new?state=${state}`, 302);
+    },
+
+    '/auth/callback': async (req) => {
+      const url = new URL(req.url);
+      const code = url.searchParams.get('code');
+      const state = url.searchParams.get('state');
+      const expectedState = req.cookies.get('oauth_state');
+      req.cookies.delete('oauth_state', { path: '/' });
+
+      // a sign-in we didn't start (or an old or forged link): refuse it
+      if (!code || !state || state !== expectedState) {
+        return Response.json({ error: 'Invalid sign-in request, please try again' }, { status: 400 });
+      }
+
+      let githubUser: { id: number; login: string };
+      let installations: { id: string; accountLogin: string }[];
+      try {
+        const userToken = await exchangeOAuthCode(GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, code, OAUTH_CALLBACK_URL);
+        githubUser = await getGitHubUser(userToken);
+        installations = await getUserInstallations(userToken);
+      } catch (err) {
+        console.error('[auth] Sign-in failed:', err);
+        return Response.json({ error: 'Sign-in with GitHub failed, please try again' }, { status: 400 });
+      }
+
+      // first sign-in creates the user; later sign-ins just refresh the login name
+      const user = await prisma.user.upsert({
+        where: { githubId: githubUser.id },
+        create: { githubId: githubUser.id, login: githubUser.login },
+        update: { login: githubUser.login },
+      });
+
+      // sync which installations this user may use, straight from GitHub.
+      // The installation_id in the URL is never trusted, or even read
+      for (const installation of installations) {
+        await prisma.installation.upsert({
+          where: { id: installation.id },
+          create: installation,
+          update: { accountLogin: installation.accountLogin },
+        });
+      }
+      await prisma.user.update({
+        where: { id: user.id },
+        // set = replace the user's list, so installations they lost access to are removed
+        data: { installations: { set: installations.map(({ id }) => ({ id })) } },
+      });
+
+      const session = await createSession(user.id);
+      req.cookies.set(SESSION_COOKIE, session.token, { ...cookieOptions, maxAge: session.maxAgeSeconds });
+
+      // until the frontend exists, land on /me to see that it worked
+      return Response.redirect(`${APP_URL}/me`, 302);
+    },
+
+    '/me': async (req) => {
+      const user = await getUser(req);
+
+      if (!user) {
+        return notSignedIn();
+      }
+
+      const installations = await prisma.installation.findMany({ where: { users: { some: { id: user.id } } } });
+      return Response.json({ id: user.id, login: user.login, installations });
+    },
+
+    // POST, not GET: a GET could be triggered from another site by something as simple as an <img> tag
+    '/auth/logout': {
+      POST: async (req) => {
+        const token = req.cookies.get(SESSION_COOKIE);
+
+        if (token) {
+          await deleteSession(token);
+        }
+
+        req.cookies.delete(SESSION_COOKIE, { path: '/' });
+        return Response.json({ ok: true });
+      },
+    },
+
     '/tasks': {
       POST: async (req) => {
+        const user = await getUser(req);
+
+        if (!user) {
+          return notSignedIn();
+        }
+
         const body = await req.json().catch(() => null);
 
         if (!isCreateTaskBody(body)) {
           return Response.json({ error: 'repoOwner, repoName and prompt are required strings' }, { status: 400 });
         }
 
+        // the installation for this repo's owner, and only if this user may use it
+        const installation = await prisma.installation.findFirst({
+          where: {
+            accountLogin: { equals: body.repoOwner, mode: 'insensitive' },
+            users: { some: { id: user.id } },
+          },
+        });
+
+        if (!installation) {
+          return Response.json(
+            { error: `The app isn't installed on ${body.repoOwner} for you. Install it at ${APP_URL}/github/install` },
+            { status: 400 },
+          );
+        }
+
         // count + create as one unit, so two requests at the same instant can't both squeeze past the limit
         const task = await prisma.$transaction(async (tx) => {
-          // only one request per installation gets past this line at a time; released when the transaction ends.
-          // hashtext turns the id into the lock's number, so different installations don't block each other
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${GITHUB_INSTALLATION_ID}))`;
+          // only one request per user gets past this line at a time; released when the transaction ends.
+          // hashtext turns the id into the lock's number, so different users don't block each other
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${user.id}))`;
 
           const active = await tx.task.count({
-            where: { installationId: GITHUB_INSTALLATION_ID, status: { in: ['QUEUED', 'RUNNING'] } },
+            where: { userId: user.id, status: { in: ['QUEUED', 'RUNNING'] } },
           });
 
           if (active >= MAX_ACTIVE_TASKS) {
@@ -98,8 +226,8 @@ const server = Bun.serve({
               repoOwner: body.repoOwner,
               repoName: body.repoName,
               prompt: body.prompt,
-              // until the GitHub install flow exists, every task uses the one installation from .env
-              installationId: GITHUB_INSTALLATION_ID,
+              installationId: installation.id,
+              userId: user.id,
               // set before adding the job, so a fast worker's RUNNING can never be overwritten by QUEUED
               status: 'QUEUED',
             },
@@ -130,10 +258,16 @@ const server = Bun.serve({
 
     '/tasks/:id': {
       GET: async (req) => {
-        const task = await prisma.task.findUnique({ where: { id: req.params.id } });
+        const user = await getUser(req);
+
+        if (!user) {
+          return notSignedIn();
+        }
+
+        const task = await prisma.task.findFirst({ where: { id: req.params.id, userId: user.id } });
 
         if (!task) {
-          return Response.json({ error: 'Task not found' }, { status: 404 });
+          return taskNotFound();
         }
 
         return Response.json(task);
@@ -141,10 +275,17 @@ const server = Bun.serve({
     },
 
     '/tasks/:id/events': async (req, server) => {
-      const task = await prisma.task.findUnique({ where: { id: req.params.id }, select: { id: true } });
+      // browsers send cookies on the WebSocket upgrade request too, so the same check works here
+      const user = await getUser(req);
+
+      if (!user) {
+        return notSignedIn();
+      }
+
+      const task = await prisma.task.findFirst({ where: { id: req.params.id, userId: user.id }, select: { id: true } });
 
       if (!task) {
-        return Response.json({ error: 'Task not found' }, { status: 404 });
+        return taskNotFound();
       }
 
       // switch this HTTP connection to a WebSocket; data becomes ws.data

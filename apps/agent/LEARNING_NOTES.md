@@ -175,6 +175,27 @@ Bigger-system alternative: **transactional outbox** (write the "to-do" into Post
   - Fix: `prisma.$transaction` + `pg_advisory_xact_lock(hashtext(installationId))`. A "bathroom key" lock: one request per installation at a time, released when the transaction ends; different installations don't block each other.
   - Tested: 6 simultaneous POSTs → exactly 3 × 201 and 3 × 429.
 
+## Step 8a: Sign in with GitHub
+
+- Two different questions (🏨 hotel): **who are you?** = sign in (OAuth, user token) · **what may we touch?** = the app installation (8b) · **remembering you** = session cookie (the wristband).
+- **Why cookies (not a token in a header)?** The browser sends them automatically; `HttpOnly` means page scripts can't steal them; deleting the session row logs out instantly; and **browsers can't add headers to WebSockets, but they do send cookies** on the upgrade request. (A CLI later would get API tokens.)
+- OAuth flow: `/auth/login` → GitHub "Authorize?" → `/auth/callback?code=…&state=…` → our server swaps the code for a user token (needs the client secret, so a leaked code is useless) → `GET /user` → upsert `User` → create `Session` → `Set-Cookie` → redirect to `/me`.
+- **`state`** = a random value in a short-lived cookie, checked on the way back. It blocks forged sign-ins (CSRF).
+- Cookie flags: `HttpOnly` (no JS access), `Secure` (https only; off on localhost), `SameSite=Lax` (other sites can't make the browser send it in a POST).
+- Sessions are stored as a **sha256 hash** of the cookie, so a leaked database can't be used to sign in.
+- Logout is `POST`, because a `GET` could be triggered by an `<img>` on another site.
+- 401 = not signed in. Someone else's task → **404** (not 403), so task ids can't be probed.
+- **How localhost works with GitHub redirects:** GitHub never connects to my laptop. It only tells *my browser* "go to localhost:3000/…", and my browser is on my laptop. Webhooks are different (GitHub's servers call you), so they need a public URL.
+- Dev vs prod: two GitHub Apps (dev with localhost URLs, prod with the real domain); `APP_URL` lives in `.env`, so the code never changes.
+
+## Step 8b: Installations
+
+- One user can use several installations (personal + org), and one org installation can serve several users → many-to-many.
+- **Don't verify the URL's `installation_id`: don't use it at all.** On every sign-in, ask GitHub with the user's own token (`GET /user/installations`) and save that list (`set` replaces it, so lost access is removed).
+- `/github/install` starts the install with a `state`; with "Request user authorization during installation" ticked, installing also signs in and comes back to `/auth/callback`.
+- `POST /tasks` finds the installation by repo owner (case-insensitive) **and** only among the user's installations. Otherwise 400 with an install link.
+- The API no longer needs `GITHUB_INSTALLATION_ID` (only the manual `index.ts` uses it).
+
 ---
 
 ## Problems I hit (and fixes)
@@ -192,6 +213,7 @@ Bigger-system alternative: **transactional outbox** (write the "to-do" into Post
 | After a 2nd crash, task stuck RUNNING forever | BullMQ default `maxStalledCount: 1` failed the job itself; our catch never ran | `maxStalledCount: 2` + sweeper rule 2 |
 | Bun WebSocket type error: `message` missing | Bun requires a `message` handler | empty `message() {}` (our stream is server → browser only) |
 | Scratchpad script couldn't import `e2b` | packages resolve from the file's folder | run temporary scripts from inside the project |
+| Postman still 401 with the cookie | the cookie editor's placeholder made it `Cookie_1=session=…` (a cookie *named* Cookie_1) | the cookie text must start with `session=` |
 
 ## Handy commands
 
@@ -212,7 +234,7 @@ kill -9 <pid>                   # simulate a crash (SIGKILL, can't be caught)
 
 ## Housekeeping TODO
 
-- [ ] Rotate keys that were pasted in chat: OpenRouter, Neon password, Redis password
+- [ ] Rotate keys that were pasted in chat: OpenRouter, Neon password, Redis password, **GitHub client secret** (before deploying), and sign out once to kill the session cookie that was pasted
 - [ ] Redis Cloud: set the eviction policy to `noeviction` (queue jobs must never be evicted)
 - [ ] Optional: `sslmode=verify-full` in `DATABASE_URL` (silences the SSL warning)
 - [ ] Delete stale `CREATED` tasks (1fdfa90e, f7337d8a)
@@ -222,6 +244,6 @@ kill -9 <pid>                   # simulate a crash (SIGKILL, can't be caught)
 ## What's left
 
 - [x] **Step 7: Spend less + limits** (7a tested by the unit check only; run a real task later)
-- [ ] **Step 8: Users + GitHub install flow** (no hardcoded installation ID)
+- [x] **Step 8: Users + GitHub install flow** (sign in with GitHub, per-user installations)
 - [ ] **Step 9: Frontend** (submit tasks, watch the live event stream)
 - [ ] **Step 10: Waiting for user** (the agent can pause and ask a question)

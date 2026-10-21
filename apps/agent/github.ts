@@ -80,3 +80,50 @@ export async function getAppBotIdentity(config: GitHubAppConfig, installationTok
   const user = await githubRequest<{ id: number }>(`/users/${encodeURIComponent(login)}`, installationToken);
   return { name: login, email: `${user.id}+${login}@users.noreply.github.com` };
 }
+
+// sign-in step 2: swap the one-time code from the redirect for a user access token (server to server).
+// The code is useless without the client secret, so seeing it in a URL doesn't help anyone
+export async function exchangeOAuthCode(clientId: string, clientSecret: string, code: string, redirectUri: string) {
+  const res = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: redirectUri }),
+  });
+  const data = (await res.json()) as { access_token?: string; error_description?: string };
+
+  if (!data.access_token) {
+    throw new Error(`GitHub sign-in failed: ${data.error_description ?? res.status}`);
+  }
+
+  return data.access_token;
+}
+
+// who does this user token belong to?
+export async function getGitHubUser(userToken: string) {
+  const res = await fetch('https://api.github.com/user', {
+    headers: { Authorization: `Bearer ${userToken}`, Accept: 'application/vnd.github+json' },
+  });
+
+  if (!res.ok) {
+    throw new Error(`GitHub GET /user failed: ${res.status}`);
+  }
+
+  return (await res.json()) as { id: number; login: string };
+}
+
+// installations of this app the user can access; asked with the user's own token, so it can't be faked
+export async function getUserInstallations(userToken: string) {
+  const res = await fetch('https://api.github.com/user/installations', {
+    headers: { Authorization: `Bearer ${userToken}`, Accept: 'application/vnd.github+json' },
+  });
+
+  if (!res.ok) {
+    throw new Error(`GitHub GET /user/installations failed: ${res.status}`);
+  }
+
+  const data = (await res.json()) as { installations: { id: number; account: { login: string } }[] };
+  return data.installations.map((installation) => ({
+    id: String(installation.id),
+    accountLogin: installation.account.login,
+  }));
+}
