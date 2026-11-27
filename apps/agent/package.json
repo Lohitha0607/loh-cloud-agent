@@ -13,6 +13,8 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
     "prisma": "7"
   },
   "peerDependencies": {
@@ -23,6 +25,9 @@
     "@prisma/adapter-pg": "7",
     "@prisma/client": "7",
     "bullmq": "6",
-    "e2b": "^2.56.0"
+    "e2b": "^2.56.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0"
   }
 }

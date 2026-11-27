@@ -2,14 +2,27 @@ import type { ServerWebSocket } from 'bun';
 import { createSession, deleteSession, getUser, randomToken, SESSION_COOKIE } from './auth';
 import { prisma } from './db';
 import { taskChannel } from './events';
-import { exchangeOAuthCode, getGitHubUser, getUserInstallations } from './github';
+import { exchangeOAuthCode, getGitHubUser, getUserInstallations, listInstallationRepos } from './github';
 import { enqueueTask } from './queue';
+import app from './web/index.html';
 
-const { REDIS_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_APP_SLUG, APP_URL } = process.env;
+const {
+  REDIS_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_APP_SLUG, APP_URL, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH,
+} = process.env;
 
 if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET || !GITHUB_APP_SLUG || !APP_URL) {
   throw new Error('Set GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, GITHUB_APP_SLUG and APP_URL in apps/agent/.env');
 }
+
+if (!GITHUB_APP_ID || !GITHUB_APP_PRIVATE_KEY_PATH) {
+  throw new Error('Set GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH in apps/agent/.env');
+}
+
+// the API lists repos for the repo picker, which needs the app's own credentials
+const githubApp = {
+  appId: GITHUB_APP_ID,
+  privateKey: await Bun.file(GITHUB_APP_PRIVATE_KEY_PATH).text(),
+};
 
 const OAUTH_CALLBACK_URL = `${APP_URL}/auth/callback`;
 // cookies only travel over https in production; localhost is plain http
@@ -63,6 +76,8 @@ type TaskWatch = {
   tabs: Set<ServerWebSocket<WatcherData>>;
   // resolves once Redis is listening; a second tab waits on it so it can't read history too early
   subscribed: Promise<number>;
+  // kept so close() can remove exactly this listener, not every listener on the channel
+  listener: (raw: string) => void;
 };
 
 // one entry per task someone is watching: one Redis subscription, shared by all its tabs
@@ -80,7 +95,13 @@ function sendEvent(ws: ServerWebSocket<WatcherData>, raw: string) {
 
 const server = Bun.serve({
   port: PORT,
+  // in development Bun rebuilds the page on save; in production it serves a prebuilt bundle
+  development: process.env.NODE_ENV !== 'production',
   routes: {
+    // the web app: both pages load the same index.html, and React picks the screen from the URL
+    '/': app,
+    '/t/:id': app,
+
     '/auth/login': (req) => {
       // CSRF protection: remember a random value and check that GitHub sends the same one back
       const state = randomToken();
@@ -149,8 +170,7 @@ const server = Bun.serve({
       const session = await createSession(user.id);
       req.cookies.set(SESSION_COOKIE, session.token, { ...cookieOptions, maxAge: session.maxAgeSeconds });
 
-      // until the frontend exists, land on /me to see that it worked
-      return Response.redirect(`${APP_URL}/me`, 302);
+      return Response.redirect(`${APP_URL}/`, 302);
     },
 
     '/me': async (req) => {
@@ -178,7 +198,40 @@ const server = Bun.serve({
       },
     },
 
+    '/repos': async (req) => {
+      const user = await getUser(req);
+
+      if (!user) {
+        return notSignedIn();
+      }
+
+      const installations = await prisma.installation.findMany({ where: { users: { some: { id: user.id } } } });
+      // ask GitHub for each installation's repos at the same time
+      const lists = await Promise.all(installations.map((installation) => listInstallationRepos(githubApp, installation.id)));
+      return Response.json(lists.flat());
+    },
+
     '/tasks': {
+      // newest first, without the big checkpoint data the list doesn't need
+      GET: async (req) => {
+        const user = await getUser(req);
+
+        if (!user) {
+          return notSignedIn();
+        }
+
+        const tasks = await prisma.task.findMany({
+          where: { userId: user.id },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+          select: {
+            id: true, repoOwner: true, repoName: true, prompt: true, status: true,
+            createdAt: true, startedAt: true, finishedAt: true,
+          },
+        });
+        return Response.json(tasks);
+      },
+
       POST: async (req) => {
         const user = await getUser(req);
 
@@ -264,7 +317,8 @@ const server = Bun.serve({
           return notSignedIn();
         }
 
-        const task = await prisma.task.findFirst({ where: { id: req.params.id, userId: user.id } });
+        // the checkpoint holds the whole conversation; the page doesn't need it
+        const task = await prisma.task.findFirst({ where: { id: req.params.id, userId: user.id }, omit: { checkpoint: true } });
 
         if (!task) {
           return taskNotFound();
@@ -307,7 +361,7 @@ const server = Bun.serve({
       let watch = watches.get(taskId);
       if (!watch) {
         const tabs = new Set<ServerWebSocket<WatcherData>>();
-        const subscribed = subscriber.subscribe(taskChannel(taskId), (raw) => {
+        const listener = (raw: string) => {
           for (const tab of tabs) {
             // still loading history? hold it. Otherwise send it now.
             if (tab.data.pending) {
@@ -316,8 +370,9 @@ const server = Bun.serve({
               sendEvent(tab, raw);
             }
           }
-        });
-        watch = { tabs, subscribed };
+        };
+        const subscribed = subscriber.subscribe(taskChannel(taskId), listener);
+        watch = { tabs, subscribed, listener };
         watches.set(taskId, watch);
       }
       watch.tabs.add(ws);
@@ -351,7 +406,11 @@ const server = Bun.serve({
       // last tab left: stop listening to this task
       if (watch.tabs.size === 0) {
         watches.delete(taskId);
-        subscriber.unsubscribe(taskChannel(taskId)).catch((err) => console.error('[ws] Unsubscribe failed:', err));
+        // the tab can close before subscribe() has finished (e.g. a quick reload);
+        // wait for it first, otherwise Redis isn't listening yet and unsubscribe throws
+        watch.subscribed
+          .then(() => subscriber.unsubscribe(taskChannel(taskId), watch.listener))
+          .catch((err) => console.error('[ws] Unsubscribe failed:', err));
       }
     },
   },

@@ -127,3 +127,23 @@ export async function getUserInstallations(userToken: string) {
     accountLogin: installation.account.login,
   }));
 }
+
+// every repo the app can access in one installation (for the repo picker);
+// a read-only metadata token, revoked right after
+export async function listInstallationRepos(config: GitHubAppConfig, installationId: string) {
+  const { token } = await githubRequest<{ token: string }>(
+    `/app/installations/${installationId}/access_tokens`,
+    createAppJwt(config),
+    { method: 'POST', body: JSON.stringify({ permissions: { metadata: 'read' } }) },
+  );
+
+  try {
+    const data = await githubRequest<{ repositories: { name: string; owner: { login: string } }[] }>(
+      '/installation/repositories?per_page=100',
+      token,
+    );
+    return data.repositories.map((repo) => ({ owner: repo.owner.login, name: repo.name }));
+  } finally {
+    await revokeInstallationToken(token).catch(() => {});
+  }
+}

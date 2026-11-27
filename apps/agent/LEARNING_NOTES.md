@@ -196,6 +196,27 @@ Bigger-system alternative: **transactional outbox** (write the "to-do" into Post
 - `POST /tasks` finds the installation by repo owner (case-insensitive) **and** only among the user's installations. Otherwise 400 with an install link.
 - The API no longer needs `GITHUB_INSTALLATION_ID` (only the manual `index.ts` uses it).
 
+## Step 9: Frontend (React served by Bun)
+
+- **React, not Next.js:** the app is all behind sign-in, so Next's big strength (SEO) doesn't help. One Bun server serves the page, the API and the WebSocket on the **same origin**, so the 🍪 just works (no CORS).
+- `Bun.serve` serves `web/index.html` directly and bundles the `.tsx` itself (no Vite). Pages live at `/` and `/t/:id`, because `/tasks/:id` is already an API route.
+- React in one line: **component** = a function that returns UI · **state** = data that redraws the screen when it changes · **effect** = "when this opens, do X (and clean up when it closes)".
+- New API routes: `GET /tasks` (my tasks, without the big checkpoint) and `GET /repos` (asked live from GitHub on every call).
+- **Colors live in CSS variables** (`--bg`, `--panel`, `--muted`…). Changing the palette = editing a few lines at the top of `styles.css`. Only colors typed in directly elsewhere had to be found by hand. Palette: `#111844 · #4B5694 · #7288AE · #EAE0CF`, plus `#1B2358` mixed in between for panels.
+- **The repo picker shows only the repos the GitHub App was given.** "Only 1 repo" was not a bug: the install had access to HabitQuest only. Change it in GitHub → Settings → Applications → the app → Configure, or with the **+ Add repos** link (`/github/install`).
+- GitHub does **not** send you back after you only *change* the repos of an existing install (only after a new one), unless "Redirect on update" is ticked in the app settings.
+
+## Scaling the workers
+
+- Now: **1 worker process × `CONCURRENCY = 2`** = 2 tasks at once.
+- 🍽️ **The queue is the order rail, workers are cooks.** All workers take jobs from the same Redis queue; BullMQ locks each job, so a task never runs twice. Workers don't know about each other; they only share `REDIS_URL` + `DATABASE_URL`.
+- Two ways to scale: **raise `CONCURRENCY`** (one cook, more pans) or **run more worker processes** (more cooks). Max tasks at once = workers × concurrency.
+- One worker can run many tasks because it mostly **waits**: the thinking happens at the model API and the code runs in E2B.
+- More than one worker = no single point of failure. If one dies, another picks up its tasks and **resumes from the checkpoint** (Step 6); the sweeper rescues stuck ones.
+- The real limits: 💸 money (≤ $1 per task), 📦 E2B's max sandboxes at once, 🚦 model rate limits, 🙋 our 3-active-tasks-per-user limit.
+- Production: run the worker as a service with N instances; **autoscaling** = more workers when the queue is long, fewer when it's empty.
+- Experiment: 2 terminals with `bun run worker`, start 3 tasks → they get split. Ctrl+C one mid-task → the other resumes it.
+
 ---
 
 ## Problems I hit (and fixes)
@@ -214,6 +235,8 @@ Bigger-system alternative: **transactional outbox** (write the "to-do" into Post
 | Bun WebSocket type error: `message` missing | Bun requires a `message` handler | empty `message() {}` (our stream is server → browser only) |
 | Scratchpad script couldn't import `e2b` | packages resolve from the file's folder | run temporary scripts from inside the project |
 | Postman still 401 with the cookie | the cookie editor's placeholder made it `Cookie_1=session=…` (a cookie *named* Cookie_1) | the cookie text must start with `session=` |
+| `Failed to start server. Is port 3000 in use?` | another API (Claude's background one) was already on port 3000 | only one program per port: stop the other one first |
+| API crashed: `unsubscribe can only be called while in subscriber mode` | a tab closed (quick reload) before `subscribe()` had finished; Bun threw **immediately**, so `.catch` couldn't catch it | `close()` waits for `watch.subscribed`, then removes only its own `listener` (another tab may have subscribed meanwhile) |
 
 ## Handy commands
 
@@ -245,5 +268,5 @@ kill -9 <pid>                   # simulate a crash (SIGKILL, can't be caught)
 
 - [x] **Step 7: Spend less + limits** (7a tested by the unit check only; run a real task later)
 - [x] **Step 8: Users + GitHub install flow** (sign in with GitHub, per-user installations)
-- [ ] **Step 9: Frontend** (submit tasks, watch the live event stream)
+- [ ] **Step 9: Frontend** (built and running in the browser; to do: "Add repos" opens a new tab + reloads repos on focus, then commit)
 - [ ] **Step 10: Waiting for user** (the agent can pause and ask a question)
