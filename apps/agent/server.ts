@@ -1,5 +1,5 @@
 import type { ServerWebSocket } from 'bun';
-import { createSession, deleteSession, getUser, randomToken, SESSION_COOKIE } from './auth';
+import { createSession, deleteSession, getUser, isAllowed, randomToken, SESSION_COOKIE } from './auth';
 import { prisma } from './db';
 import { taskChannel } from './events';
 import { exchangeOAuthCode, getGitHubUser, getUserInstallations, listInstallationRepos } from './github';
@@ -145,6 +145,12 @@ const server = Bun.serve({
         return Response.json({ error: 'Sign-in with GitHub failed, please try again' }, { status: 400 });
       }
 
+      // invite-only: no user row and no session for anyone not on the list
+      if (!isAllowed(githubUser.login)) {
+        console.warn(`[auth] Refused sign-in from ${githubUser.login}: not on ALLOWED_GITHUB_USERS`);
+        return new Response('Sorry, loh is invite-only right now.', { status: 403 });
+      }
+
       // first sign-in creates the user; later sign-ins just refresh the login name
       const user = await prisma.user.upsert({
         where: { githubId: githubUser.id },
@@ -237,6 +243,11 @@ const server = Bun.serve({
 
         if (!user) {
           return notSignedIn();
+        }
+
+        // a second check, so a session from before the list changed can't start tasks
+        if (!isAllowed(user.login)) {
+          return Response.json({ error: 'loh is invite-only right now' }, { status: 403 });
         }
 
         const body = await req.json().catch(() => null);

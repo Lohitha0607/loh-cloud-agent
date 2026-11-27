@@ -270,3 +270,9 @@ kill -9 <pid>                   # simulate a crash (SIGKILL, can't be caught)
 - [x] **Step 8: Users + GitHub install flow** (sign in with GitHub, per-user installations)
 - [ ] **Step 9: Frontend** (built and running in the browser; to do: "Add repos" opens a new tab + reloads repos on focus, then commit)
 - [ ] **Step 10: Waiting for user** (the agent can pause and ask a question)
+
+## Step 9b: invite-only (allow-list) before going public
+- **Why:** once loh has a public URL, anyone with a GitHub account could sign in and start tasks that spend my OpenRouter and E2B money.
+- **How:** `ALLOWED_GITHUB_USERS=Lohitha0607` in `.env` (comma-separated, case-insensitive). `isAllowed(login)` in `auth.ts`.
+- **Two checks:** (1) at sign-in (`/auth/callback`): not on the list → 403, no user row, no session; (2) at `POST /tasks`: a session created before the list changed still can't start tasks.
+- **Unset list = anyone** (fine on localhost; the server prints a warning so I notice in production).

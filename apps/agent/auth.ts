@@ -39,6 +39,20 @@ export async function getUser(req: Bun.BunRequest) {
   return session.user;
 }
 
+// invite-only: ALLOWED_GITHUB_USERS=alice,bob in .env. Unset = anyone may sign in (fine on localhost, not in production)
+const allowedUsers = (process.env.ALLOWED_GITHUB_USERS ?? '')
+  .split(',')
+  .map((name) => name.trim().toLowerCase())
+  .filter(Boolean);
+
+if (allowedUsers.length === 0) {
+  console.warn('[auth] ALLOWED_GITHUB_USERS is not set: anyone with a GitHub account can sign in and start tasks');
+}
+
+export function isAllowed(login: string) {
+  return allowedUsers.length === 0 || allowedUsers.includes(login.toLowerCase());
+}
+
 export async function deleteSession(token: string) {
   await prisma.session.deleteMany({ where: { id: hashToken(token) } });
 }
