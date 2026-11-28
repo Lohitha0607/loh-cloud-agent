@@ -1,21 +1,3 @@
-# backend
+# agent
 
-To install dependencies:
-
-```bash
-bun install
-```
-
-To run:
-
-```bash
-bun run index.ts
-```
-
-To type check:
-
-```bash
-bun check
-```
-
-This project was created using `bun init` in bun v1.4.3. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.
+The loh API, worker and web app. See the [main README](../../README.md) for what it does and how to run it, and [LEARNING_NOTES.md](LEARNING_NOTES.md) for how it was built, step by step.
